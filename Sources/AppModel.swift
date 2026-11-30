@@ -71,8 +71,15 @@ final class AppModel: ObservableObject {
         let ip = deviceIP.trimmingCharacters(in: .whitespaces)
         queue.async {
             self.wanted = coordinate
-            self.apply(ip: ip)
-            self.startTimer(ip: ip)
+            // Keep resending only after a first success; a failed start waits for the user.
+            if self.apply(ip: ip) {
+                self.startTimer(ip: ip)
+            } else {
+                self.timer?.cancel()
+                self.timer = nil
+                self.wanted = nil
+                DispatchQueue.main.async { self.keepAlive.stop() }
+            }
         }
     }
 
@@ -106,9 +113,9 @@ final class AppModel: ObservableObject {
             do {
                 let data = try self.pairingData()
                 try DeviceBridge.checkReachable(ip: ip)
-                let provider = try DeviceBridge.makeProvider(ip: ip, pairing: data)
-                defer { idevice_provider_free(provider) }
-                let mounted = try DeviceBridge.isDiskImageMounted(provider: provider)
+                let tunnel = try DeviceBridge.openTunnel(ip: ip, pairing: data)
+                defer { tunnel.close() }
+                let mounted = try DeviceBridge.isDiskImageMounted(tunnel)
                 message = "Connected. Developer Disk Image: \(mounted ? "mounted" : "not mounted yet (done on first Teleport)")."
             } catch {
                 message = error.localizedDescription
@@ -134,27 +141,31 @@ final class AppModel: ObservableObject {
     private func openSession(ip: String) throws -> LocationSession {
         let data = try pairingData()
         try DeviceBridge.checkReachable(ip: ip)
-        let provider = try DeviceBridge.makeProvider(ip: ip, pairing: data)
-        defer { idevice_provider_free(provider) }
+        publish(.working("Opening the tunnel…"))
+        var tunnel = try DeviceBridge.openTunnel(ip: ip, pairing: data)
 
-        if try !DeviceBridge.isDiskImageMounted(provider: provider) {
+        if try !DeviceBridge.isDiskImageMounted(tunnel) {
             publish(.working("Preparing the Developer Disk Image…"))
             let files = try DiskImage.load { text in
                 AppLog.shared.add(text)
                 self.publish(.working(text))
             }
             publish(.working("Mounting the Developer Disk Image…"))
-            try DeviceBridge.mountDiskImage(provider: provider, pairing: data, image: files.image,
+            try DeviceBridge.mountDiskImage(tunnel, image: files.image,
                                             trustCache: files.trustCache, manifest: files.manifest)
             AppLog.shared.add("Developer Disk Image mounted.")
+            // The new developer services appear only in a fresh tunnel.
+            tunnel.close()
+            tunnel = try DeviceBridge.openTunnel(ip: ip, pairing: data)
         }
         publish(.working("Opening location service…"))
-        return try LocationSession(provider: provider)
+        return try LocationSession(tunnel: tunnel)
     }
 
     /// Sends the wanted location; reconnects once if the old connection has died.
-    private func apply(ip: String) {
-        guard let coordinate = wanted else { return }
+    @discardableResult
+    private func apply(ip: String) -> Bool {
+        guard let coordinate = wanted else { return false }
         var lastError: Error?
         for _ in 0..<2 {
             do {
@@ -163,7 +174,7 @@ final class AppModel: ObservableObject {
                 try session?.set(latitude: coordinate.latitude, longitude: coordinate.longitude)
                 if isNew { AppLog.shared.add("Location set.") }
                 publish(.active)
-                return
+                return true
             } catch {
                 lastError = error
                 session?.close()
@@ -173,6 +184,7 @@ final class AppModel: ObservableObject {
         let text = lastError?.localizedDescription ?? "Unknown error"
         AppLog.shared.add(text)
         publish(.failed(text))
+        return false
     }
 
     private func startTimer(ip: String) {

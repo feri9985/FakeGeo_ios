@@ -21,6 +21,7 @@ private func check(_ error: UnsafeMutablePointer<IdeviceFfiError>?, _ step: Stri
 /// All calls block, so use them from one background queue only.
 enum DeviceBridge {
     static let lockdownPort: UInt16 = 62078
+    static let remotePairingPort: UInt16 = 49152
 
     /// Fails fast with a readable message when the VPN is off.
     static func checkReachable(ip: String, timeout: TimeInterval = 5) throws {
@@ -59,21 +60,103 @@ enum DeviceBridge {
     }
 
     static func validatePairing(_ data: Data) throws {
+        if let remote = try? makeRemotePairing(data) {
+            rp_pairing_file_free(remote)
+            return
+        }
         idevice_pairing_file_free(try makePairing(data))
     }
 
-    static func makeProvider(ip: String, pairing data: Data) throws -> OpaquePointer {
+    private static func makeRemotePairing(_ data: Data) throws -> OpaquePointer {
+        var pairing: OpaquePointer?
+        let bytes = [UInt8](data)
+        try check(rp_pairing_file_from_bytes(bytes, uintptr_t(bytes.count), &pairing), "Reading the remote pairing keys")
+        guard let result = pairing else { throw BridgeError("The pairing file has no remote pairing keys.") }
+        return result
+    }
+
+    private static func address(ip: String, port: UInt16) throws -> sockaddr_in {
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = lockdownPort.bigEndian
+        address.sin_port = port.bigEndian
         guard inet_pton(AF_INET, ip, &address.sin_addr) == 1 else {
             throw BridgeError("\"\(ip)\" is not a valid IPv4 address.")
         }
+        return address
+    }
+
+    // MARK: Tunnel
+
+    /// Opens the developer tunnel. Tries remote pairing first (iOS 17.4+),
+    /// then the older lockdown route, and reports both errors if neither works.
+    static func openTunnel(ip: String, pairing data: Data) throws -> Tunnel {
+        let remoteFailure: String
+        do {
+            let tunnel = try openRemoteTunnel(ip: ip, pairing: data)
+            AppLog.shared.add("Tunnel open (remote pairing).")
+            return tunnel
+        } catch {
+            remoteFailure = error.localizedDescription
+            AppLog.shared.add("Remote pairing: \(remoteFailure)")
+        }
+        do {
+            let tunnel = try openLockdownTunnel(ip: ip, pairing: data)
+            AppLog.shared.add("Tunnel open (lockdown).")
+            return tunnel
+        } catch {
+            AppLog.shared.add("Lockdown: \(error.localizedDescription)")
+            throw BridgeError("No tunnel. Remote pairing: \(remoteFailure) | Lockdown: \(error.localizedDescription)")
+        }
+    }
+
+    private static func openRemoteTunnel(ip: String, pairing data: Data) throws -> Tunnel {
+        var target = try address(ip: ip, port: remotePairingPort)
+        let pairing = try makeRemotePairing(data)
+        defer { rp_pairing_file_free(pairing) }
+
+        var adapter: OpaquePointer?
+        var handshake: OpaquePointer?
+        let error = withUnsafePointer(to: &target) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                tunnel_create_rppairing(generic, socklen_t(MemoryLayout<sockaddr_in>.size), "FakeGeo",
+                                        pairing, nil, nil, &adapter, &handshake)
+            }
+        }
+        let tunnel = Tunnel(adapter: adapter, handshake: handshake)
+        try check(error, "Opening the tunnel")
+        return tunnel
+    }
+
+    private static func openLockdownTunnel(ip: String, pairing data: Data) throws -> Tunnel {
+        let provider = try makeProvider(ip: ip, pairing: data)
+        defer { idevice_provider_free(provider) }
+
+        var proxy: OpaquePointer?
+        try check(core_device_proxy_connect(provider, &proxy), "Opening CoreDeviceProxy")
+
+        var port: UInt16 = 0
+        let portError = core_device_proxy_get_server_rsd_port(proxy, &port)
+        if portError != nil { core_device_proxy_free(proxy) }
+        try check(portError, "Reading the service port")
+
+        // This call takes ownership of the proxy.
+        let tunnel = Tunnel(adapter: nil, handshake: nil)
+        try check(core_device_proxy_create_tcp_adapter(proxy, &tunnel.adapter), "Creating the tunnel")
+
+        var stream: OpaquePointer?
+        try check(adapter_connect(tunnel.adapter, port, &stream), "Connecting through the tunnel")
+        // This call takes ownership of the stream.
+        try check(rsd_handshake_new(stream, &tunnel.handshake), "Service handshake")
+        return tunnel
+    }
+
+    static func makeProvider(ip: String, pairing data: Data) throws -> OpaquePointer {
+        var target = try address(ip: ip, port: lockdownPort)
 
         let pairing = try makePairing(data)
         var provider: OpaquePointer?
-        let error = withUnsafePointer(to: &address) { pointer in
+        let error = withUnsafePointer(to: &target) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
                 idevice_tcp_provider_new(generic, pairing, "FakeGeo", &provider)
             }
@@ -87,9 +170,9 @@ enum DeviceBridge {
 
     // MARK: Developer Disk Image
 
-    static func isDiskImageMounted(provider: OpaquePointer) throws -> Bool {
+    static func isDiskImageMounted(_ tunnel: Tunnel) throws -> Bool {
         var mounter: OpaquePointer?
-        try check(image_mounter_connect(provider, &mounter), "Opening the image mounter")
+        try check(image_mounter_connect_rsd(tunnel.adapter, tunnel.handshake, &mounter), "Opening the image mounter")
         defer { image_mounter_free(mounter) }
 
         var list: UnsafeMutablePointer<plist_t?>?
@@ -99,14 +182,10 @@ enum DeviceBridge {
         return count > 0
     }
 
-    private static func uniqueChipID(provider: OpaquePointer, pairing data: Data) throws -> UInt64 {
+    private static func uniqueChipID(_ tunnel: Tunnel) throws -> UInt64 {
         var lockdown: OpaquePointer?
-        try check(lockdownd_connect(provider, &lockdown), "Connecting to lockdownd")
+        try check(lockdownd_connect_rsd(tunnel.adapter, tunnel.handshake, &lockdown), "Connecting to lockdownd")
         defer { lockdownd_client_free(lockdown) }
-
-        let pairing = try makePairing(data)
-        defer { idevice_pairing_file_free(pairing) }
-        try check(lockdownd_start_session(lockdown, pairing), "Starting a secure session")
 
         var value: plist_t?
         try check(lockdownd_get_value(lockdown, "UniqueChipID", nil, &value), "Reading the chip ID")
@@ -117,19 +196,18 @@ enum DeviceBridge {
         return chip
     }
 
-    static func mountDiskImage(provider: OpaquePointer, pairing: Data,
-                               image: Data, trustCache: Data, manifest: Data) throws {
-        let chip = try uniqueChipID(provider: provider, pairing: pairing)
+    static func mountDiskImage(_ tunnel: Tunnel, image: Data, trustCache: Data, manifest: Data) throws {
+        let chip = try uniqueChipID(tunnel)
 
         var mounter: OpaquePointer?
-        try check(image_mounter_connect(provider, &mounter), "Opening the image mounter")
+        try check(image_mounter_connect_rsd(tunnel.adapter, tunnel.handshake, &mounter), "Opening the image mounter")
         defer { image_mounter_free(mounter) }
 
         let imageBytes = [UInt8](image)
         let trustBytes = [UInt8](trustCache)
         let manifestBytes = [UInt8](manifest)
-        let error = image_mounter_mount_personalized_with_callback(
-            mounter, provider,
+        let error = image_mounter_mount_personalized_with_callback_rsd(
+            mounter, tunnel.adapter, tunnel.handshake,
             imageBytes, size_t(imageBytes.count),
             trustBytes, size_t(trustBytes.count),
             manifestBytes, size_t(manifestBytes.count),
@@ -139,41 +217,35 @@ enum DeviceBridge {
     }
 }
 
+/// The developer tunnel to this iPhone and the list of services behind it.
+final class Tunnel {
+    fileprivate(set) var adapter: OpaquePointer?
+    fileprivate(set) var handshake: OpaquePointer?
+
+    fileprivate init(adapter: OpaquePointer?, handshake: OpaquePointer?) {
+        self.adapter = adapter
+        self.handshake = handshake
+    }
+
+    func close() {
+        if let handle = handshake { rsd_handshake_free(handle); handshake = nil }
+        if let handle = adapter { adapter_free(handle); adapter = nil }
+    }
+
+    deinit { close() }
+}
+
 /// One live connection to the location simulation service.
 /// The simulated location stays only while this connection is open.
 final class LocationSession {
-    private var adapter: OpaquePointer?
-    private var handshake: OpaquePointer?
+    private let tunnel: Tunnel
     private var server: OpaquePointer?
     private var simulation: OpaquePointer?
 
-    init(provider: OpaquePointer) throws {
-        // If a step throws, deinit does not run for a half-built object, so clean up here.
-        do {
-            try open(provider: provider)
-        } catch {
-            close()
-            throw error
-        }
-    }
-
-    private func open(provider: OpaquePointer) throws {
-        var proxy: OpaquePointer?
-        try check(core_device_proxy_connect(provider, &proxy), "Opening CoreDeviceProxy")
-
-        var port: UInt16 = 0
-        let portError = core_device_proxy_get_server_rsd_port(proxy, &port)
-        if portError != nil { core_device_proxy_free(proxy) }
-        try check(portError, "Reading the service port")
-
-        // This call takes ownership of the proxy.
-        try check(core_device_proxy_create_tcp_adapter(proxy, &adapter), "Creating the tunnel")
-
-        var stream: OpaquePointer?
-        try check(adapter_connect(adapter, port, &stream), "Connecting through the tunnel")
-        // This call takes ownership of the stream.
-        try check(rsd_handshake_new(stream, &handshake), "Service handshake")
-        try check(remote_server_connect_rsd(adapter, handshake, &server), "Opening the developer service")
+    init(tunnel: Tunnel) throws {
+        self.tunnel = tunnel
+        // If a step throws after this point, deinit still runs and cleans up.
+        try check(remote_server_connect_rsd(tunnel.adapter, tunnel.handshake, &server), "Opening the developer service")
         try check(location_simulation_new(server, &simulation), "Opening location simulation")
     }
 
@@ -188,8 +260,7 @@ final class LocationSession {
     func close() {
         if let handle = simulation { location_simulation_free(handle); simulation = nil }
         if let handle = server { remote_server_free(handle); server = nil }
-        if let handle = handshake { rsd_handshake_free(handle); handshake = nil }
-        if let handle = adapter { adapter_free(handle); adapter = nil }
+        tunnel.close()
     }
 
     deinit { close() }

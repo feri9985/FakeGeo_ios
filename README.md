@@ -8,7 +8,7 @@
 - Developer Mode روشن: Settings ▸ Privacy & Security ▸ Developer Mode
 - اپ **LocalDevVPN** از App Store
 - **SideStore** برای امضا و نصب (با اپل آیدی رایگان هر ۷ روز Refresh)
-- **pairing file** از نوع معمولی (lockdown / `.mobiledevicepairing`)، نه RPPairing
+- **pairing file**: در iloader ▸ **Manage Pairing File** ▸ **Export** (فایل `pairingFile.plist`)
 
 ## نصب
 1. از بخش [Releases](../../releases/latest) فایل `FakeGeo.ipa` را دانلود کنید.
