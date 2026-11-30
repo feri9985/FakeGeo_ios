@@ -1,0 +1,88 @@
+name: Build IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Pinned version of https://github.com/jkcoxson/idevice (MIT)
+  IDEVICE_REF: c8fff6d7fb2690eaeb591ce510754effa7b1e19b
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache device library
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: Vendor
+          key: idevice-ios-${{ env.IDEVICE_REF }}-v1
+
+      - name: Download device library source
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: jkcoxson/idevice
+          ref: ${{ env.IDEVICE_REF }}
+          path: idevice-src
+
+      - name: Build device library
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: idevice-src/ffi
+        run: |
+          rustup target add aarch64-apple-ios
+          export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)"
+          export IPHONEOS_DEPLOYMENT_TARGET=17.0
+          cargo build --release --locked --target aarch64-apple-ios --features obfuscate
+          mkdir -p "$GITHUB_WORKSPACE/Vendor"
+          cp idevice.h "$GITHUB_WORKSPACE/Vendor/"
+          cp ../target/aarch64-apple-ios/release/libidevice_ffi.a "$GITHUB_WORKSPACE/Vendor/"
+          cp ../LICENSE.txt "$GITHUB_WORKSPACE/Vendor/idevice-LICENSE.txt"
+
+      - name: Generate Xcode project
+        run: |
+          rm -rf idevice-src
+          cp Vendor/idevice-LICENSE.txt Resources/
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build app
+        run: |
+          set -o pipefail
+          xcodebuild -project FakeGeo.xcodeproj -scheme FakeGeo -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee xcodebuild.log
+
+      - name: Show compile errors
+        if: failure()
+        run: |
+          grep -nE "error:|Undefined symbols|ld: " xcodebuild.log | head -60 || true
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/FakeGeo.app Payload/
+          zip -qry FakeGeo.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FakeGeo-ipa
+          path: FakeGeo.ipa
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" FakeGeo.ipa \
+            --target "$GITHUB_SHA" \
+            --title "FakeGeo build ${{ github.run_number }}" \
+            --notes "Unsigned IPA. Sign and install it with SideStore."

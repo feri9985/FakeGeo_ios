@@ -1,0 +1,10 @@
+Vendor/
+build/
+Payload/
+*.ipa
+*.xcodeproj
+Info.plist
+xcodebuild.log
+*.mobiledevicepairing
+pairingFile.plist
+Resources/idevice-LICENSE.txt
